@@ -1,5 +1,6 @@
+import type { OrcaWorkerApi } from 'orca/worker'
 import { assert, test } from 'orca/testing'
-import { loadBoard, openChat } from './worker'
+import { loadBoard, openChat, resolveNotifications, startWorker } from './worker'
 import { DAY, NOW, inLanguage, item } from './test-fixtures'
 
 const envelope = (result: unknown) => JSON.stringify({ ok: true, result })
@@ -504,4 +505,185 @@ test("a paired server's chat is found on that server and opened here, a Git work
   opened.length = 0
   await openChat(runner, open, 'worker-chat', [], 'build-mac', async () => [])
   assert.deepEqual(opened, ['repo-1::/Users/alice/projects/demo-app'])
+})
+
+function mockWorkerEnv(initialSettings: Record<string, unknown> = {}, failSettings = false) {
+  const settings: Record<string, unknown> = { language: 'fr', ...initialSettings }
+  const settingsListeners = new Set<() => void>()
+  const notifications: { title: string; body?: string }[] = []
+  const statusUpdates: unknown[] = []
+  const noop = () => ({ dispose() {} })
+
+  const orca = {
+    api: { major: 1, minor: 10 },
+    commands: { register: noop },
+    events: { on: noop },
+    hooks: { on: noop },
+    host: {
+      has: () => true,
+      call: async (method: string, params?: unknown) => {
+        if (method === 'notifications.show') {
+          notifications.push(params as { title: string; body?: string })
+          return { delivered: true }
+        }
+        if (method === 'statusBar.update') {
+          statusUpdates.push(params)
+          return { ok: true }
+        }
+        return {}
+      }
+    },
+    panels: {
+      handle: noop,
+      post: () => {}
+    },
+    storage: {
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+      keys: async () => [],
+      onDidChange: noop
+    },
+    settings: {
+      get: async (key?: string) => {
+        if (failSettings) throw new Error('settings unavailable')
+        return key === undefined ? { ...settings } : settings[key]
+      },
+      set: async (key: string, value: unknown) => {
+        settings[key] = value
+      },
+      onDidChange: (listener: () => void) => {
+        settingsListeners.add(listener)
+        return { dispose: () => void settingsListeners.delete(listener) }
+      }
+    },
+    secrets: {
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {}
+    },
+    grantedCapabilities: [],
+    log: () => {}
+  } as unknown as OrcaWorkerApi
+
+  return {
+    orca,
+    notifications,
+    statusUpdates,
+    setSetting: (key: string, value: unknown) => {
+      settings[key] = value
+      for (const listener of settingsListeners) listener()
+    }
+  }
+}
+
+function boardRunner(getItems: () => { number: number; status: string; title: string; createdAt: number }[]) {
+  return async (args: string[]) =>
+    args[1] === 'list' ? envelope({ bots: [{ id: 'b1', name: 'Cofounder' }] }) : envelope({ items: getItems() })
+}
+
+test('resolveNotifications only enables notifications when strictly true', () => {
+  assert.equal(resolveNotifications(true), true)
+  assert.equal(resolveNotifications(false), false)
+  assert.equal(resolveNotifications(undefined), false)
+  assert.equal(resolveNotifications(null), false)
+  assert.equal(resolveNotifications('true'), false)
+  assert.equal(resolveNotifications(1), false)
+  assert.equal(resolveNotifications({}), false)
+})
+
+test('notifications stay off by default when unset, false, non-boolean, or unreadable', async () => {
+  await inLanguage('fr', async () => {
+    for (const scenario of [
+      { settings: {}, failSettings: false },
+      { settings: { notifications: false }, failSettings: false },
+      { settings: { notifications: 'true' }, failSettings: false },
+      { settings: {}, failSettings: true }
+    ]) {
+      let current = [{ number: 1, status: 'needs_you', title: 'Un', createdAt: 1 }]
+      const env = mockWorkerEnv(scenario.settings, scenario.failSettings)
+      const worker = startWorker(env.orca, {
+        runner: boardRunner(() => current),
+        avatars: async () => ({}),
+        groups: async () => [],
+        pollMs: 0
+      })
+      try {
+        await worker.ready
+        current = [...current, { number: 2, status: 'needs_you', title: 'Deux', createdAt: 2 }]
+        await worker.read()
+        assert.deepEqual(env.notifications, [])
+        assert.equal(env.statusUpdates.length, 2)
+      } finally {
+        worker.dispose()
+      }
+    }
+  })
+})
+
+test('notifications fire for arriving needs_you items when notifications is explicitly true', async () => {
+  await inLanguage('fr', async () => {
+    let current = [{ number: 1, status: 'needs_you', title: 'Un', createdAt: 1 }]
+    const env = mockWorkerEnv({ notifications: true })
+    const worker = startWorker(env.orca, {
+      runner: boardRunner(() => current),
+      avatars: async () => ({}),
+      groups: async () => [],
+      pollMs: 0
+    })
+    try {
+      await worker.ready
+      // first read only seeds known items
+      assert.deepEqual(env.notifications, [])
+      current = [...current, { number: 2, status: 'needs_you', title: 'Deux', createdAt: 2 }]
+      await worker.read()
+      assert.deepEqual(env.notifications, [{ title: 'Cofounder a besoin de toi', body: '2 Deux' }])
+    } finally {
+      worker.dispose()
+    }
+  })
+})
+
+test('toggling notifications via onDidChange never retroactively notifies seen items and gates future arrivals', async () => {
+  await inLanguage('fr', async () => {
+    let current = [{ number: 1, status: 'needs_you', title: 'Un', createdAt: 1 }]
+    const env = mockWorkerEnv()
+    const worker = startWorker(env.orca, {
+      runner: boardRunner(() => current),
+      avatars: async () => ({}),
+      groups: async () => [],
+      pollMs: 0
+    })
+    try {
+      await worker.ready
+      // arrives while notifications are off: no alert, but still tracked in known
+      current = [...current, { number: 2, status: 'needs_you', title: 'Deux', createdAt: 2 }]
+      await worker.read()
+      assert.deepEqual(env.notifications, [])
+
+      // enabling notifications must not retroactively notify items 1 or 2
+      env.setSetting('notifications', true)
+      await worker.settled()
+      assert.deepEqual(env.notifications, [])
+
+      // a subsequent new arrival DOES notify
+      current = [...current, { number: 3, status: 'needs_you', title: 'Trois', createdAt: 3 }]
+      await worker.read()
+      assert.deepEqual(env.notifications, [{ title: 'Cofounder a besoin de toi', body: '3 Trois' }])
+
+      // disabling notifications suppresses subsequent arrivals
+      env.setSetting('notifications', false)
+      await worker.settled()
+      current = [...current, { number: 4, status: 'needs_you', title: 'Quatre', createdAt: 4 }]
+      await worker.read()
+      assert.equal(env.notifications.length, 1)
+
+      // re-enabling does not retroactively notify item 4 either
+      env.setSetting('notifications', true)
+      await worker.settled()
+      assert.equal(env.notifications.length, 1)
+    } finally {
+      worker.dispose()
+    }
+  })
 })

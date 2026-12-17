@@ -1,5 +1,6 @@
 {
   "name": "orca-bot-inbox",
+  "version": "0.2.2",
   "private": true,
   "scripts": {
     "typecheck": "node node_modules/typescript/bin/tsc -p .",

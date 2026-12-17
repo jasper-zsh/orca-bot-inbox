@@ -386,6 +386,9 @@ export function notificationOf(items: readonly BotItem[]): { title: string; body
   return { title: t().notifyMany(items.length), body: bots.join(', ') }
 }
 
+/** Whether desktop notifications are enabled: strictly `true`; off whenever unset, invalid, or unreadable. */
+export const resolveNotifications = (setting: unknown): boolean => setting === true
+
 /** What a read changed, without the time it was made: a panel hears of a change, not of every read. */
 const fingerprint = (board: Board) => JSON.stringify([board.items, board.failures, board.snoozedHere, board.groups])
 
@@ -404,7 +407,28 @@ const SNOOZES_KEY = 'snoozes'
 const ANSWERS_KEY = 'answers'
 const STATUS_ITEM = 'needs-you'
 
-export default function activate(orca: OrcaWorkerApi): void {
+export type WorkerDeps = {
+  runner?: Runner
+  avatars?: (names: string[]) => Promise<Board['avatars']>
+  groups?: () => Promise<StoredGroup[]>
+  pollMs?: number
+  settleMs?: number
+}
+
+export type WorkerHandle = {
+  ready: Promise<void>
+  read: () => Promise<Board>
+  settled: () => Promise<void>
+  dispose: () => void
+}
+
+export function startWorker(orca: OrcaWorkerApi, deps: WorkerDeps = {}): WorkerHandle {
+  const runner = deps.runner ?? orcaCli
+  const avatars = deps.avatars ?? botAvatars
+  const readGroups = deps.groups ?? storedGroups
+  const pollMs = deps.pollMs ?? POLL_MS
+  const settleMs = deps.settleMs ?? SETTLE_MS
+
   let latest: Board | null = null
   // as the CLI read it: a snooze removed must not keep the date it put on the item
   let latestRead: Board | null = null
@@ -414,6 +438,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let inFlight: Promise<Board> | null = null
   // as the last read found them: where a group's room opens is never sent to the panel
   let groups: StoredGroup[] = []
+  let notificationsEnabled = false
+  let settingsSeq = 0
 
   async function answered(): Promise<Answered> {
     const stored = await orca.storage.get(ANSWERS_KEY).catch(() => null)
@@ -425,7 +451,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Snoozes) : {}
   }
 
-  /** Applies the snoozes, updates the count, notifies what is new, and tells the panels of a change. */
+  /** Applies the snoozes, updates the count, notifies what is new when enabled, and tells the panels of a change. */
   async function publish(raw: Board): Promise<Board> {
     const now = Date.now()
     latestRead = raw
@@ -438,7 +464,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       .catch(() => undefined)
     const note = notificationOf(arrivals(known, waiting))
     known = nextKnown(known, waiting, unread)
-    if (note) await orca.host.call('notifications.show', note).catch(() => undefined)
+    if (notificationsEnabled && note) await orca.host.call('notifications.show', note).catch(() => undefined)
     const print = fingerprint(board)
     if (print !== shown) {
       shown = print
@@ -449,8 +475,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   function read(): Promise<Board> {
     // a read of the groups that fails keeps the last ones, so a moment's lock does not clear the filter
-    inFlight ??= loadBoard(orcaCli, botAvatars, () =>
-      storedGroups().then(
+    inFlight ??= loadBoard(runner, avatars, () =>
+      readGroups().then(
         (found) => (groups = found),
         () => groups
       )
@@ -471,73 +497,116 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.log(`read failed: ${reason}`)
     void orca.host.call('statusBar.update', { id: STATUS_ITEM, ...failedLine(reason) }).catch(() => undefined)
   }
-  // the Language setting picks the strings the worker writes (deadlines, status bar, notifications,
-  // answers to bots): read it before the first read, and read the bots again when it changes
-  const applyLanguage = async () =>
-    setLanguage(resolveLanguage(await orca.settings.get('language').catch(() => undefined)))
-  void applyLanguage()
-    .then(() => read())
-    .catch(log)
-  orca.settings.onDidChange(() => {
-    void applyLanguage()
+  // the Language and Notifications settings pick the strings the worker writes (deadlines, status bar,
+  // notifications, answers to bots) and whether arrivals trigger desktop notifications: read both before
+  // the first read, and read the bots again when settings change
+  const applySettings = async () => {
+    const seq = ++settingsSeq
+    const [lang, notify] = await Promise.all([
+      orca.settings.get('language').catch(() => undefined),
+      orca.settings.get('notifications').catch(() => undefined)
+    ])
+    if (seq !== settingsSeq) return
+    setLanguage(resolveLanguage(lang))
+    notificationsEnabled = resolveNotifications(notify)
+  }
+  let lastSync: Promise<void> = Promise.resolve()
+  const sync = () =>
+    (lastSync = applySettings()
       .then(() => read())
-      .catch(log)
-  })
-  setInterval(() => void read().catch(log), POLL_MS)
+      .then(
+        () => undefined,
+        (error) => log(error)
+      ))
+  const ready = sync()
+  const poll = pollMs > 0 ? setInterval(() => void read().catch(log), pollMs) : undefined
   let settle: ReturnType<typeof setTimeout> | undefined
-  orca.events.on('agent.status.changed', () => {
-    clearTimeout(settle)
-    settle = setTimeout(() => void read().catch(log), SETTLE_MS)
-  })
+  let answerRefresh: ReturnType<typeof setTimeout> | undefined
 
-  orca.commands.register('bot-inbox.open', () => openPanel(orcaCli))
-  orca.panels.handle('board.load', () => (latest && Date.now() - latest.loadedAt < FRESH_MS ? latest : read()))
-  orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
-    const sent = await answered()
-    const result = await answerItem(
-      orcaCli,
-      number,
-      answers,
-      sent[String(number)]?.question ?? null,
-      await where({ bot, number })
-    )
-    if (result.sent && result.question) {
-      // only what still matches an open question is kept, so the store never grows
-      const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
-      const kept = Object.fromEntries(Object.entries(sent).filter(([key, entry]) => open.get(key) === entry.question))
-      kept[String(number)] = { question: result.question, at: Date.now() }
-      await orca.storage.set(ANSWERS_KEY, kept)
-      if (latestRead) await publish(latestRead)
+  const disposables = [
+    orca.settings.onDidChange(() => {
+      void sync()
+    }),
+    orca.events.on('agent.status.changed', () => {
+      clearTimeout(settle)
+      settle = setTimeout(() => void read().catch(log), settleMs)
+    }),
+    orca.commands.register('bot-inbox.open', () => openPanel(runner)),
+    orca.panels.handle('board.load', () => (latest && Date.now() - latest.loadedAt < FRESH_MS ? latest : read())),
+    orca.panels.handle('item.answer', async ({ number, answers, bot }) => {
+      const sent = await answered()
+      const result = await answerItem(
+        runner,
+        number,
+        answers,
+        sent[String(number)]?.question ?? null,
+        await where({ bot, number })
+      )
+      if (result.sent && result.question) {
+        // only what still matches an open question is kept, so the store never grows
+        const open = new Map((latestRead?.items ?? []).map((item) => [String(item.number), item.questionId]))
+        const kept = Object.fromEntries(Object.entries(sent).filter(([key, entry]) => open.get(key) === entry.question))
+        kept[String(number)] = { question: result.question, at: Date.now() }
+        await orca.storage.set(ANSWERS_KEY, kept)
+        if (latestRead) await publish(latestRead)
+      }
+      // the bot picks it up within seconds: read again soon so the card leaves Needs you
+      if (result.sent) {
+        clearTimeout(answerRefresh)
+        answerRefresh = setTimeout(() => void read().catch(log), settleMs)
+      }
+      return result
+    }),
+    orca.panels.handle('item.snooze', async ({ number, until }) => {
+      const now = Date.now()
+      // ended snoozes are dropped as the next one is written, so the store never grows
+      const kept = Object.fromEntries(Object.entries(await snoozes()).filter(([, end]) => end > now))
+      if (until === null || until <= now) {
+        delete kept[String(number)]
+        // brought back by hand, it is no news: only a snooze reaching its day notifies
+        known?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
+      } else kept[String(number)] = until
+      await orca.storage.set(SNOOZES_KEY, kept)
+      return latestRead ? publish(latestRead) : read()
+    }),
+    orca.panels.handle('item.show', async ({ number, bot }) => showItem(runner, number, await where({ bot, number }))),
+    orca.panels.handle('chat.open', async ({ chatId, bot }) =>
+      openChat(
+        runner,
+        (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
+        chatId,
+        groups,
+        await where({ bot, chatId }),
+        async () => (await orca.host.call('workspace.list', undefined)).workspaces
+      )
+    ),
+    orca.panels.handle('item.focus', (request) => {
+      orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
+      return { posted: true }
+    })
+  ]
+
+  return {
+    ready,
+    read,
+    settled: () => lastSync,
+    dispose: () => {
+      if (poll) clearInterval(poll)
+      clearTimeout(settle)
+      clearTimeout(answerRefresh)
+      for (const disposable of disposables) disposable.dispose()
     }
-    // the bot picks it up within seconds: read again soon so the card leaves Needs you
-    if (result.sent) setTimeout(() => void read().catch(log), SETTLE_MS)
-    return result
-  })
-  orca.panels.handle('item.snooze', async ({ number, until }) => {
-    const now = Date.now()
-    // ended snoozes are dropped as the next one is written, so the store never grows
-    const kept = Object.fromEntries(Object.entries(await snoozes()).filter(([, end]) => end > now))
-    if (until === null || until <= now) {
-      delete kept[String(number)]
-      // brought back by hand, it is no news: only a snooze reaching its day notifies
-      known?.set(number, latestRead?.items.find((item) => item.number === number)?.bot ?? '')
-    } else kept[String(number)] = until
-    await orca.storage.set(SNOOZES_KEY, kept)
-    return latestRead ? publish(latestRead) : read()
-  })
-  orca.panels.handle('item.show', async ({ number, bot }) => showItem(orcaCli, number, await where({ bot, number })))
-  orca.panels.handle('chat.open', async ({ chatId, bot }) =>
-    openChat(
-      orcaCli,
-      (workspaceId) => orca.host.call('workspace.open', { workspaceId }),
-      chatId,
-      groups,
-      await where({ bot, chatId }),
-      async () => (await orca.host.call('workspace.list', undefined)).workspaces
-    )
-  )
-  orca.panels.handle('item.focus', (request) => {
-    orca.panels.post('item.focus', { number: request.number, open: request.open ?? [], unfold: request.unfold })
-    return { posted: true }
-  })
+  }
+}
+
+let active: WorkerHandle | null = null
+
+export default function activate(orca: OrcaWorkerApi): void {
+  active?.dispose()
+  active = startWorker(orca)
+}
+
+export function deactivate(): void {
+  active?.dispose()
+  active = null
 }
